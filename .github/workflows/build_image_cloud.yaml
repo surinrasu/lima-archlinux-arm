@@ -1,0 +1,240 @@
+name: Build Arch Linux Lima Images
+
+on:
+  repository_dispatch:
+    types:
+      - build-images
+  workflow_dispatch:
+
+concurrency:
+  group: build-archlinux-lima-images
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      build_timestamp: ${{ steps.meta.outputs.build_timestamp }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      upstream_state_b64: ${{ steps.upstream.outputs.upstream_state_b64 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set executable bits
+        run: chmod +x build.sh create-image.sh create-archlinux-template.sh check-upstream.sh
+
+      - id: meta
+        name: Compute release metadata
+        run: |
+          build_timestamp="$(date -u '+%Y%m%d%H%M%S')"
+          release_tag="snapshot-${build_timestamp}"
+          echo "build_timestamp=${build_timestamp}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+
+      - id: upstream
+        name: Capture current upstream state
+        run: |
+          bash ./check-upstream.sh --output upstream-state.json >/dev/null
+          echo "upstream_state_b64=$(base64 < upstream-state.json | tr -d '\n')" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - arch: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set executable bits
+        run: chmod +x build.sh create-image.sh create-archlinux-template.sh check-upstream.sh
+
+      - name: Build image
+        env:
+          BUILD_TIMESTAMP: ${{ needs.prepare.outputs.build_timestamp }}
+        run: |
+          mkdir -p /tmp/lima/output /tmp/release-assets
+          bash ./create-image.sh \
+            --arch "${{ matrix.arch }}" \
+            --build-timestamp "$BUILD_TIMESTAMP" \
+            --compress 1 \
+            --output-dir /tmp/lima/output \
+            --metadata "/tmp/release-assets/${{ matrix.arch }}-build.json"
+
+      - name: Render release templates
+        env:
+          BUILD_TIMESTAMP: ${{ needs.prepare.outputs.build_timestamp }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          asset_dir="/tmp/release-assets"
+          qcow2_asset="archlinux-${BUILD_TIMESTAMP}-${{ matrix.arch }}.qcow2.xz"
+          qcow2_path="/tmp/lima/output/${qcow2_asset}"
+          digest="sha512:$(openssl dgst -sha512 -r "$qcow2_path" | awk '{print tolower($1)}')"
+          image_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${qcow2_asset}"
+
+          cp "/tmp/lima/output/archlinux-${BUILD_TIMESTAMP}-${{ matrix.arch }}.img.xz" "$asset_dir/"
+          cp "/tmp/lima/output/${qcow2_asset}" "$asset_dir/"
+          cp "/tmp/lima/output/archlinux-${BUILD_TIMESTAMP}-${{ matrix.arch }}.vmdk.xz" "$asset_dir/"
+
+          bash ./create-archlinux-template.sh \
+            --arch "${{ matrix.arch }}" \
+            --vm-type qemu \
+            --image-location "$image_url" \
+            --digest "$digest" \
+            --output "${asset_dir}/archlinux-${BUILD_TIMESTAMP}-${{ matrix.arch }}-qemu.yaml"
+
+          if [[ "${{ matrix.arch }}" == "aarch64" ]]; then
+            bash ./create-archlinux-template.sh \
+              --arch aarch64 \
+              --vm-type vz \
+              --image-location "$image_url" \
+              --digest "$digest" \
+              --output "${asset_dir}/archlinux-${BUILD_TIMESTAMP}-aarch64-vz.yaml"
+
+            bash ./create-archlinux-template.sh \
+              --arch aarch64 \
+              --vm-type vz \
+              --rosetta \
+              --image-location "$image_url" \
+              --digest "$digest" \
+              --output "${asset_dir}/archlinux-${BUILD_TIMESTAMP}-aarch64-vz-rosetta.yaml"
+          fi
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.arch }}
+          path: /tmp/release-assets/*
+          if-no-files-found: error
+
+  release:
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build release manifest
+        env:
+          BUILD_TIMESTAMP: ${{ needs.prepare.outputs.build_timestamp }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          UPSTREAM_STATE_B64: ${{ needs.prepare.outputs.upstream_state_b64 }}
+        run: |
+          printf '%s' "$UPSTREAM_STATE_B64" | base64 --decode > release-assets/upstream-state.json
+          release_base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          images_json='[]'
+
+          for arch in aarch64 x86_64; do
+            qcow2_file="release-assets/archlinux-${BUILD_TIMESTAMP}-${arch}.qcow2.xz"
+            raw_file="release-assets/archlinux-${BUILD_TIMESTAMP}-${arch}.img.xz"
+            vmdk_file="release-assets/archlinux-${BUILD_TIMESTAMP}-${arch}.vmdk.xz"
+            digest="sha512:$(openssl dgst -sha512 -r "$qcow2_file" | awk '{print tolower($1)}')"
+
+            if [[ "$arch" == "aarch64" ]]; then
+              templates_json="$(jq -n \
+                --arg build_timestamp "$BUILD_TIMESTAMP" \
+                --arg release_base "$release_base" \
+                '[
+                  {
+                    asset_name: ("archlinux-" + $build_timestamp + "-aarch64-qemu.yaml"),
+                    vm_type: "qemu",
+                    rosetta: false,
+                    url: ($release_base + "/archlinux-" + $build_timestamp + "-aarch64-qemu.yaml")
+                  },
+                  {
+                    asset_name: ("archlinux-" + $build_timestamp + "-aarch64-vz.yaml"),
+                    vm_type: "vz",
+                    rosetta: false,
+                    url: ($release_base + "/archlinux-" + $build_timestamp + "-aarch64-vz.yaml")
+                  },
+                  {
+                    asset_name: ("archlinux-" + $build_timestamp + "-aarch64-vz-rosetta.yaml"),
+                    vm_type: "vz",
+                    rosetta: true,
+                    url: ($release_base + "/archlinux-" + $build_timestamp + "-aarch64-vz-rosetta.yaml")
+                  }
+                ]')"
+            else
+              templates_json="$(jq -n \
+                --arg build_timestamp "$BUILD_TIMESTAMP" \
+                --arg release_base "$release_base" \
+                '[
+                  {
+                    asset_name: ("archlinux-" + $build_timestamp + "-x86_64-qemu.yaml"),
+                    vm_type: "qemu",
+                    rosetta: false,
+                    url: ($release_base + "/archlinux-" + $build_timestamp + "-x86_64-qemu.yaml")
+                  }
+                ]')"
+            fi
+
+            arch_json="$(jq -n \
+              --arg arch "$arch" \
+              --arg release_base "$release_base" \
+              --arg raw_asset "$(basename "$raw_file")" \
+              --arg qcow2_asset "$(basename "$qcow2_file")" \
+              --arg vmdk_asset "$(basename "$vmdk_file")" \
+              --arg qcow2_digest "$digest" \
+              --argjson templates "$templates_json" \
+              '{
+                arch: $arch,
+                raw_asset: $raw_asset,
+                qcow2_asset: $qcow2_asset,
+                vmdk_asset: $vmdk_asset,
+                qcow2_digest: $qcow2_digest,
+                raw_url: ($release_base + "/" + $raw_asset),
+                qcow2_url: ($release_base + "/" + $qcow2_asset),
+                vmdk_url: ($release_base + "/" + $vmdk_asset),
+                templates: $templates
+              }')"
+
+            images_json="$(jq -n --argjson current "$images_json" --argjson item "$arch_json" '$current + [$item]')"
+          done
+
+          jq -n \
+            --arg build_timestamp "$BUILD_TIMESTAMP" \
+            --arg release_tag "$RELEASE_TAG" \
+            --slurpfile upstream release-assets/upstream-state.json \
+            --argjson images "$images_json" \
+            '{
+              build_timestamp: $build_timestamp,
+              release_tag: $release_tag,
+              upstream_state: $upstream[0],
+              images: $images
+            }' > "release-assets/manifest-${BUILD_TIMESTAMP}.json"
+
+          cp "release-assets/manifest-${BUILD_TIMESTAMP}.json" "release-assets/manifest-latest.json"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: "release-assets/*.xz"
+
+      - name: Publish GitHub release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ needs.prepare.outputs.release_tag }}
+          name: ${{ needs.prepare.outputs.release_tag }}
+          commit: ${{ github.sha }}
+          artifacts: "release-assets/*"
+          makeLatest: true
+          allowUpdates: true
+          omitBody: true

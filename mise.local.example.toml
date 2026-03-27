@@ -1,0 +1,6 @@
+[env]
+DOCKER_HOST = "unix:///Users/you/.colima/default/docker.sock"
+
+# Optional: override the repository used by release-style template tasks
+# when GITHUB_REPOSITORY is not set in the environment.
+# RELEASE_REPOSITORY = "owner/repo"

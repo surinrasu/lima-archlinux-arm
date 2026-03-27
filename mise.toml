@@ -1,0 +1,348 @@
+[tools]
+act = "latest"
+colima = "latest"
+shellcheck = "latest"
+
+[env]
+ARTIFACTS_DIR = ".artifacts"
+ACT_HOME = ".artifacts/act-home"
+ACT_DOCKER_CONFIG_DIR = ".artifacts/act-home/.docker"
+ACT_XDG_CACHE_HOME = ".artifacts/act-cache"
+ACT_RUNNER_IMAGE = "catthehacker/ubuntu:act-latest"
+ACT_PLATFORM = "ubuntu-latest"
+ACT_CONTAINER_DAEMON_SOCKET = "-"
+BUILD_RUNNER_IMAGE = "catthehacker/ubuntu:act-latest"
+WORKFLOW_BUILD_IMAGE = ".github/workflows/build_image_cloud.yaml"
+WORKFLOW_CHECK_UPSTREAM = ".github/workflows/check_upstream.yml"
+RELEASE_REPOSITORY = "example/repo"
+
+[tasks."check:bash"]
+description = "Parse the shell scripts with bash -n"
+run = "bash -n build.sh check-upstream.sh create-archlinux-template.sh create-image.sh"
+
+[tasks."check:shellcheck"]
+description = "Lint the shell scripts with shellcheck"
+run = "shellcheck build.sh check-upstream.sh create-archlinux-template.sh create-image.sh"
+
+[tasks."check:mise"]
+description = "Validate mise tasks"
+run = "mise tasks validate"
+
+[tasks.check]
+description = "Run lightweight local checks"
+run = [
+  "mise run check:bash",
+  "mise run check:shellcheck",
+  "mise run check:mise",
+]
+
+[tasks."colima:status"]
+description = "Show the current Colima status"
+run = "colima status"
+
+[tasks."act:prepare"]
+description = "Run the build_image_cloud prepare job locally with act"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+mkdir -p "$ACT_DOCKER_CONFIG_DIR" "$ACT_XDG_CACHE_HOME"
+printf '{}\n' > "$ACT_DOCKER_CONFIG_DIR/config.json"
+DOCKER_CONFIG="$ACT_DOCKER_CONFIG_DIR" docker image inspect "$ACT_RUNNER_IMAGE" >/dev/null 2>&1 || DOCKER_CONFIG="$ACT_DOCKER_CONFIG_DIR" docker pull "$ACT_RUNNER_IMAGE"
+ACT_WORKSPACE="$(mktemp -d "$ACT_XDG_CACHE_HOME/workspace.XXXXXX")"
+cleanup() {
+  rm -rf "$ACT_WORKSPACE"
+}
+trap cleanup EXIT
+rsync -a --delete \
+  --exclude '.artifacts/' \
+  --exclude '.git/' \
+  --exclude 'mise.local.toml' \
+  ./ "$ACT_WORKSPACE/"
+cd "$ACT_WORKSPACE"
+HOME="$ACT_HOME" \
+XDG_CACHE_HOME="$ACT_XDG_CACHE_HOME" \
+DOCKER_CONFIG="$ACT_DOCKER_CONFIG_DIR" \
+act -j prepare \
+  --pull=false \
+  --container-daemon-socket "$ACT_CONTAINER_DAEMON_SOCKET" \
+  -P "$ACT_PLATFORM=$ACT_RUNNER_IMAGE" \
+  -W "$WORKFLOW_BUILD_IMAGE" \
+  workflow_dispatch
+'''
+
+[tasks."act:check-upstream"]
+description = "Run the check_upstream workflow locally with act"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+mkdir -p "$ACT_DOCKER_CONFIG_DIR" "$ACT_XDG_CACHE_HOME"
+printf '{}\n' > "$ACT_DOCKER_CONFIG_DIR/config.json"
+DOCKER_CONFIG="$ACT_DOCKER_CONFIG_DIR" docker image inspect "$ACT_RUNNER_IMAGE" >/dev/null 2>&1 || DOCKER_CONFIG="$ACT_DOCKER_CONFIG_DIR" docker pull "$ACT_RUNNER_IMAGE"
+ACT_WORKSPACE="$(mktemp -d "$ACT_XDG_CACHE_HOME/workspace.XXXXXX")"
+cleanup() {
+  rm -rf "$ACT_WORKSPACE"
+}
+trap cleanup EXIT
+rsync -a --delete \
+  --exclude '.artifacts/' \
+  --exclude '.git/' \
+  --exclude 'mise.local.toml' \
+  ./ "$ACT_WORKSPACE/"
+cd "$ACT_WORKSPACE"
+HOME="$ACT_HOME" \
+XDG_CACHE_HOME="$ACT_XDG_CACHE_HOME" \
+DOCKER_CONFIG="$ACT_DOCKER_CONFIG_DIR" \
+act -j check \
+  --pull=false \
+  --container-daemon-socket "$ACT_CONTAINER_DAEMON_SOCKET" \
+  -P "$ACT_PLATFORM=$ACT_RUNNER_IMAGE" \
+  -W "$WORKFLOW_CHECK_UPSTREAM" \
+  workflow_dispatch
+'''
+
+[tasks."test:ci"]
+description = "Run the local act workflow smoke tests"
+run = [
+  "mise run act:prepare",
+  "mise run act:check-upstream",
+]
+
+[tasks."build:x86_64"]
+description = "Build the x86_64 image inside a Colima-backed Linux runner"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_BASE="$ARTIFACTS_DIR/runs/x86_64"
+OUT="$OUT_BASE/$RUN_ID"
+mkdir -p "$OUT"
+printf '%s\n' "$RUN_ID" > "$OUT_BASE/latest-run"
+printf '%s\n' "$RUN_ID" > "$OUT/latest-timestamp"
+docker run --rm --platform linux/amd64 --privileged -v "$PWD":/workspace -w /workspace "$BUILD_RUNNER_IMAGE" \
+  bash -lc "set -euo pipefail; bash ./create-image.sh --arch x86_64 --build-timestamp $RUN_ID --compress 0 --output-dir /workspace/$OUT"
+'''
+
+[tasks."build:x86_64:compressed"]
+description = "Build the compressed x86_64 image set and metadata inside Colima"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_BASE="$ARTIFACTS_DIR/runs/x86_64-compressed"
+OUT="$OUT_BASE/$RUN_ID"
+mkdir -p "$OUT"
+printf '%s\n' "$RUN_ID" > "$OUT_BASE/latest-run"
+printf '%s\n' "$RUN_ID" > "$OUT/latest-timestamp"
+docker run --rm --platform linux/amd64 --privileged -v "$PWD":/workspace -w /workspace "$BUILD_RUNNER_IMAGE" \
+  bash -lc "set -euo pipefail; bash ./create-image.sh --arch x86_64 --build-timestamp $RUN_ID --compress 1 --output-dir /workspace/$OUT --metadata /workspace/$OUT/x86_64-build.json"
+'''
+
+[tasks."build:aarch64"]
+description = "Build the aarch64 image inside a Colima-backed Linux runner"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_BASE="$ARTIFACTS_DIR/runs/aarch64"
+OUT="$OUT_BASE/$RUN_ID"
+mkdir -p "$OUT"
+printf '%s\n' "$RUN_ID" > "$OUT_BASE/latest-run"
+printf '%s\n' "$RUN_ID" > "$OUT/latest-timestamp"
+docker run --rm --platform linux/arm64 --privileged -v "$PWD":/workspace -w /workspace "$BUILD_RUNNER_IMAGE" \
+  bash -lc "set -euo pipefail; bash ./create-image.sh --arch aarch64 --build-timestamp $RUN_ID --compress 0 --output-dir /workspace/$OUT"
+'''
+
+[tasks."build:aarch64:compressed"]
+description = "Build the compressed aarch64 image set and metadata inside Colima"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_BASE="$ARTIFACTS_DIR/runs/aarch64-compressed"
+OUT="$OUT_BASE/$RUN_ID"
+mkdir -p "$OUT"
+printf '%s\n' "$RUN_ID" > "$OUT_BASE/latest-run"
+printf '%s\n' "$RUN_ID" > "$OUT/latest-timestamp"
+docker run --rm --platform linux/arm64 --privileged -v "$PWD":/workspace -w /workspace "$BUILD_RUNNER_IMAGE" \
+  bash -lc "set -euo pipefail; bash ./create-image.sh --arch aarch64 --build-timestamp $RUN_ID --compress 1 --output-dir /workspace/$OUT --metadata /workspace/$OUT/aarch64-build.json"
+'''
+
+[tasks."verify:image:x86_64"]
+description = "Mount the latest x86_64 raw image and print the key guest files"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+RUN_ID="$(cat "$ARTIFACTS_DIR/runs/x86_64/latest-run")"
+IMG="/workspace/$ARTIFACTS_DIR/runs/x86_64/$RUN_ID/archlinux-${RUN_ID}-x86_64.img"
+docker run --rm --platform linux/amd64 --privileged -e IMG="$IMG" -v "$PWD":/workspace -w /workspace "$BUILD_RUNNER_IMAGE" bash -lc '
+set -euo pipefail
+boot_loop="$(losetup -f --show -r -o $((1024*1024)) --sizelimit $((512*1024*1024)) "$IMG")"
+root_loop="$(losetup -f --show -r -o $((513*1024*1024)) "$IMG")"
+boot_mount="$(mktemp -d)"
+root_mount="$(mktemp -d)"
+cleanup() {
+  umount "$boot_mount" 2>/dev/null || true
+  umount "$root_mount" 2>/dev/null || true
+  losetup -d "$boot_loop" 2>/dev/null || true
+  losetup -d "$root_loop" 2>/dev/null || true
+  rmdir "$boot_mount" "$root_mount" 2>/dev/null || true
+}
+trap cleanup EXIT
+mount -o ro "$boot_loop" "$boot_mount"
+mount -o ro "$root_loop" "$root_mount"
+echo "[mirrorlist]"
+sed -n "1,10p" "$root_mount/etc/pacman.d/mirrorlist"
+echo "[efi]"
+find "$boot_mount/EFI" -maxdepth 3 -type f | sort
+echo "[loader]"
+sed -n "1,20p" "$boot_mount/loader/entries/arch.conf"
+'
+'''
+
+[tasks."verify:image:aarch64"]
+description = "Mount the latest aarch64 raw image and print the key guest files"
+run = '''
+set -eu
+: "${DOCKER_HOST:?Set DOCKER_HOST in mise.local.toml}"
+RUN_ID="$(cat "$ARTIFACTS_DIR/runs/aarch64/latest-run")"
+IMG="/workspace/$ARTIFACTS_DIR/runs/aarch64/$RUN_ID/archlinux-${RUN_ID}-aarch64.img"
+docker run --rm --platform linux/arm64 --privileged -e IMG="$IMG" -v "$PWD":/workspace -w /workspace "$BUILD_RUNNER_IMAGE" bash -lc '
+set -euo pipefail
+boot_loop="$(losetup -f --show -r -o $((1024*1024)) --sizelimit $((512*1024*1024)) "$IMG")"
+root_loop="$(losetup -f --show -r -o $((513*1024*1024)) "$IMG")"
+boot_mount="$(mktemp -d)"
+root_mount="$(mktemp -d)"
+cleanup() {
+  umount "$boot_mount" 2>/dev/null || true
+  umount "$root_mount" 2>/dev/null || true
+  losetup -d "$boot_loop" 2>/dev/null || true
+  losetup -d "$root_loop" 2>/dev/null || true
+  rmdir "$boot_mount" "$root_mount" 2>/dev/null || true
+}
+trap cleanup EXIT
+mount -o ro "$boot_loop" "$boot_mount"
+mount -o ro "$root_loop" "$root_mount"
+echo "[mirrorlist]"
+sed -n "1,10p" "$root_mount/etc/pacman.d/mirrorlist"
+echo "[efi]"
+find "$boot_mount/EFI" -maxdepth 3 -type f | sort
+echo "[loader]"
+sed -n "1,20p" "$boot_mount/loader/entries/arch.conf"
+'
+'''
+
+[tasks."template:x86_64:local"]
+description = "Generate the local x86_64 qemu template from the latest build"
+run = '''
+set -eu
+RUN_ID="$(cat "$ARTIFACTS_DIR/runs/x86_64/latest-run")"
+OUT="$ARTIFACTS_DIR/runs/x86_64/$RUN_ID"
+bash ./create-archlinux-template.sh \
+  --arch x86_64 \
+  --vm-type qemu \
+  --image-location "$OUT/archlinux-${RUN_ID}-x86_64.qcow2" \
+  --output "$OUT/archlinux-${RUN_ID}-x86_64-qemu.yaml"
+'''
+
+[tasks."template:x86_64:release"]
+description = "Generate the release-style x86_64 qemu template from the latest compressed build"
+run = '''
+set -eu
+RUN_ID="$(cat "$ARTIFACTS_DIR/runs/x86_64-compressed/latest-run")"
+OUT="$ARTIFACTS_DIR/runs/x86_64-compressed/$RUN_ID"
+QCOW2="$OUT/archlinux-${RUN_ID}-x86_64.qcow2.xz"
+DIGEST="sha512:$(openssl dgst -sha512 -r "$QCOW2" | awk '{print tolower($1)}')"
+REPOSITORY="${GITHUB_REPOSITORY:-$RELEASE_REPOSITORY}"
+URL="https://github.com/$REPOSITORY/releases/download/snapshot-$RUN_ID/archlinux-${RUN_ID}-x86_64.qcow2.xz"
+bash ./create-archlinux-template.sh \
+  --arch x86_64 \
+  --vm-type qemu \
+  --image-location "$URL" \
+  --digest "$DIGEST" \
+  --output "$OUT/archlinux-${RUN_ID}-x86_64-qemu-release.yaml"
+'''
+
+[tasks."template:aarch64:local"]
+description = "Generate the local aarch64 qemu/vz/vz-rosetta templates from the latest build"
+run = '''
+set -eu
+RUN_ID="$(cat "$ARTIFACTS_DIR/runs/aarch64/latest-run")"
+OUT="$ARTIFACTS_DIR/runs/aarch64/$RUN_ID"
+bash ./create-archlinux-template.sh \
+  --arch aarch64 \
+  --vm-type qemu \
+  --image-location "$OUT/archlinux-${RUN_ID}-aarch64.qcow2" \
+  --output "$OUT/archlinux-${RUN_ID}-aarch64-qemu.yaml"
+bash ./create-archlinux-template.sh \
+  --arch aarch64 \
+  --vm-type vz \
+  --image-location "$OUT/archlinux-${RUN_ID}-aarch64.qcow2" \
+  --output "$OUT/archlinux-${RUN_ID}-aarch64-vz.yaml"
+bash ./create-archlinux-template.sh \
+  --arch aarch64 \
+  --vm-type vz \
+  --rosetta \
+  --image-location "$OUT/archlinux-${RUN_ID}-aarch64.qcow2" \
+  --output "$OUT/archlinux-${RUN_ID}-aarch64-vz-rosetta.yaml"
+'''
+
+[tasks."template:aarch64:release"]
+description = "Generate the release-style aarch64 qemu/vz/vz-rosetta templates from the latest compressed build"
+run = '''
+set -eu
+RUN_ID="$(cat "$ARTIFACTS_DIR/runs/aarch64-compressed/latest-run")"
+OUT="$ARTIFACTS_DIR/runs/aarch64-compressed/$RUN_ID"
+QCOW2="$OUT/archlinux-${RUN_ID}-aarch64.qcow2.xz"
+DIGEST="sha512:$(openssl dgst -sha512 -r "$QCOW2" | awk '{print tolower($1)}')"
+REPOSITORY="${GITHUB_REPOSITORY:-$RELEASE_REPOSITORY}"
+URL="https://github.com/$REPOSITORY/releases/download/snapshot-$RUN_ID/archlinux-${RUN_ID}-aarch64.qcow2.xz"
+bash ./create-archlinux-template.sh \
+  --arch aarch64 \
+  --vm-type qemu \
+  --image-location "$URL" \
+  --digest "$DIGEST" \
+  --output "$OUT/archlinux-${RUN_ID}-aarch64-qemu-release.yaml"
+bash ./create-archlinux-template.sh \
+  --arch aarch64 \
+  --vm-type vz \
+  --image-location "$URL" \
+  --digest "$DIGEST" \
+  --output "$OUT/archlinux-${RUN_ID}-aarch64-vz-release.yaml"
+bash ./create-archlinux-template.sh \
+  --arch aarch64 \
+  --vm-type vz \
+  --rosetta \
+  --image-location "$URL" \
+  --digest "$DIGEST" \
+  --output "$OUT/archlinux-${RUN_ID}-aarch64-vz-rosetta-release.yaml"
+'''
+
+[tasks."test:x86_64"]
+description = "Run the local x86_64 build, verify the image, and generate the local template"
+run = [
+  "mise run build:x86_64",
+  "mise run verify:image:x86_64",
+  "mise run template:x86_64:local",
+]
+
+[tasks."test:aarch64"]
+description = "Run the local aarch64 build, verify the image, and generate the local templates"
+run = [
+  "mise run build:aarch64",
+  "mise run verify:image:aarch64",
+  "mise run template:aarch64:local",
+]
+
+[tasks."test:x86_64:compressed"]
+description = "Run the compressed x86_64 build and generate the release-style template"
+run = [
+  "mise run build:x86_64:compressed",
+  "mise run template:x86_64:release",
+]
+
+[tasks."test:aarch64:compressed"]
+description = "Run the compressed aarch64 build and generate the release-style templates"
+run = [
+  "mise run build:aarch64:compressed",
+  "mise run template:aarch64:release",
+]

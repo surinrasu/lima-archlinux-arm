@@ -1,0 +1,85 @@
+name: Check Arch Upstream State
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: check-archlinux-upstream
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set executable bits
+        run: chmod +x check-upstream.sh
+
+      - name: Ensure GitHub CLI
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          sudo apt-get update
+          sudo apt-get install --yes -qq gh
+
+      - name: Compute upstream state
+        run: bash ./check-upstream.sh --output upstream-state.json >/dev/null
+
+      - name: Compare with latest published manifest
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current_hash="$(jq -r '.combined_sha256' upstream-state.json)"
+          manifest_url="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
+              --jq '.assets[]? | select(.name=="manifest-latest.json") | .browser_download_url' 2>/dev/null || true
+          )"
+
+          if [[ -z "$manifest_url" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "reason=no-latest-manifest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          curl -fsSL "$manifest_url" -o latest-manifest.json
+          previous_hash="$(jq -r '.upstream_state.combined_sha256 // ""' latest-manifest.json)"
+
+          if [[ "$current_hash" == "$previous_hash" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no-change" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "reason=upstream-changed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dispatch build workflow
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "GH_TOKEN is not set; skipping repository_dispatch in this environment."
+            exit 0
+          fi
+
+          jq -n \
+            --arg event_type "build-images" \
+            --arg reason "${{ steps.compare.outputs.reason }}" \
+            '{
+              event_type: $event_type,
+              client_payload: {
+                reason: $reason
+              }
+            }' > dispatch.json
+
+          gh api "repos/${GITHUB_REPOSITORY}/dispatches" --method POST --input dispatch.json

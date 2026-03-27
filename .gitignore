@@ -1,0 +1,5 @@
+agents.local.md
+mise.local.toml
+.artifacts/act-home/
+.artifacts/act-cache/
+.DS_Store
